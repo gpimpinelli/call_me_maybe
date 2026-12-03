@@ -6,36 +6,6 @@ A robust, high-performance function calling system powered by **constrained deco
 
 ---
 
-## Contents
-
-- [Description](#description)
-- [Instructions](#instructions)
-  - [Prerequisites](#prerequisites)
-  - [Installation](#installation)
-  - [Execution](#execution)
-  - [Code Quality and Linting](#code-quality-and-linting)
-- [Algorithm Explanation](#algorithm-explanation)
-  - [1. Chat-ML Prompt Conditioning](#1-chat-ml-prompt-conditioning)
-  - [2. Structural Prefix Injection](#2-structural-prefix-injection)
-  - [3. Trie-Guided Function Selection](#3-trie-guided-function-selection)
-  - [4. Schema-Aware Parameter Extraction](#4-schema-aware-parameter-extraction)
-- [Design Decisions](#design-decisions)
-  - [Prefix Injection vs. Raw Grammar FSM](#prefix-injection-vs-raw-grammar-fsm)
-  - [Character-Level Trie with Fast Subword Search](#character-level-trie-with-fast-subword-search)
-  - [Custom BPE Tokenizer Architecture](#custom-bpe-tokenizer-architecture)
-  - [Pre-Computed First-Character Indexing](#pre-computed-first-character-indexing)
-  - [Pydantic v2 Schema Enforcement](#pydantic-v2-schema-enforcement)
-- [Performance Analysis](#performance-analysis)
-  - [Benchmark Results](#benchmark-results)
-  - [Execution Metrics](#execution-metrics)
-- [Challenges Faced](#challenges-faced)
-- [Testing Strategy](#testing-strategy)
-- [Example Usage](#example-usage)
-- [Bonus Features](#bonus-features)
-- [Resources](#resources)
-
----
-
 ## Description
 
 Small language models (such as `Qwen/Qwen3-0.6B`, with ~596M parameters) struggle significantly to generate well-formed, structured outputs consistently. When asked to produce valid JSON adhering to rigid schemas, unconstrained models often hallucinate function names, output malformed syntax (e.g., missing quotes, unbalanced brackets), or introduce conversational prose.
@@ -55,6 +25,14 @@ Small language models (such as `Qwen/Qwen3-0.6B`, with ~596M parameters) struggl
 - **Package Manager**: [uv](https://github.com/astral-sh/uv)
 - **Environment**: Linux or WSL2 (Ubuntu recommended)
 - **Hugging Face Token** *(Optional)*: `HF_TOKEN` for faster and authenticated downloads from the Hugging Face Hub.
+
+### 42 Cluster / Goinfre Environment Setup
+
+To avoid exceeding home directory disk quotas on 42 cluster machines, redirect `uv`, Hugging Face, and cache directories to `/goinfre` before installing dependencies or running the project:
+
+```bash
+export UV_PROJECT_ENVIRONMENT=/goinfre/$USER/venvs/call_me_maybe UV_LINK_MODE=copy XDG_CACHE_HOME=/goinfre/$USER/.cache TMPDIR=/goinfre/$USER/tmp UV_CACHE_DIR=/goinfre/$USER/uv HF_HOME=/goinfre/$USER/huggingface
+```
 
 ### Installation
 
@@ -261,20 +239,20 @@ Measured on standard commodity CPU hardware via `make debug` (`time uv run pytho
 ## Challenges Faced
 
 1. **Subword BPE Token Splitting**:
-   - *Problem*: The model often emits tokens that contain leading whitespace markers or partial words (e.g., `Ġfn_` vs `fn_`). A naive character-level match fails if the token boundary does not align with the Trie step.
-   - *Solution*: Pre-decoding tokens and maintaining normalized string representations inside `_decoded_tokens`, walking the Trie path character by character for each candidate token.
+  - *Problem*: The model often emits tokens that contain leading whitespace markers or partial words (e.g., `Ġfn_` vs `fn_`). A naive character-level match fails if the token boundary does not align with the Trie step.
+  - *Solution*: Pre-decoding tokens and maintaining normalized string representations inside `_decoded_tokens`, walking the Trie path character by character for each candidate token.
 
 2. **String Delimiter Run-ons**:
-   - *Problem*: In free generation, small language models often fail to emit the closing quotation mark `"` and continue generating conversational filler or hallucinated arguments.
-   - *Solution*: Implemented a competitive logit comparison: tracking the best quote-bearing token against the best non-quote token. If the quote token is preferred by the model, string decoding terminates immediately.
+  - *Problem*: In free generation, small language models often fail to emit the closing quotation mark `"` and continue generating conversational filler or hallucinated arguments.
+  - *Solution*: Implemented a competitive logit comparison: tracking the best quote-bearing token against the best non-quote token. If the quote token is preferred by the model, string decoding terminates immediately.
 
 3. **Vocabulary Size vs. Latency**:
-   - *Problem*: Iterating over all 151,000+ tokens in pure Python at every generation step caused unacceptable latency (>20 minutes total runtime).
-   - *Solution*: Implemented first-character hash mapping (`_tokens_by_first_char`). Evaluating only the tokens starting with Trie-allowed characters reduced candidate checks by >99%, bringing execution time down to ~2m55s on CPU.
+  - *Problem*: Iterating over all 151,000+ tokens in pure Python at every generation step caused unacceptable latency (>20 minutes total runtime).
+  - *Solution*: Implemented first-character hash mapping (`_tokens_by_first_char`). Evaluating only the tokens starting with Trie-allowed characters reduced candidate checks by >99%, bringing execution time down to ~2m55s on CPU.
 
 4. **Multi-byte UTF-8 Streaming**:
-   - *Problem*: Non-ASCII characters can be split across multiple BPE tokens. Decoding individual token IDs sequentially led to Unicode replacement characters (`\ufffd`).
-   - *Solution*: Implemented byte accumulation in `decode_list`, buffering raw byte arrays and decoding UTF-8 only when encountering token boundaries or complete code points.
+  - *Problem*: Non-ASCII characters can be split across multiple BPE tokens. Decoding individual token IDs sequentially led to Unicode replacement characters (`\ufffd`).
+  - *Solution*: Implemented byte accumulation in `decode_list`, buffering raw byte arrays and decoding UTF-8 only when encountering token boundaries or complete code points.
 
 ---
 
@@ -332,15 +310,15 @@ uv run python -m src \
 This project implements several optional bonus enhancements:
 
 1. **Custom Tokenizer Implementation (`CustomTokenizer`)**:
-   - Completely recoded BPE tokenizer in `src/custom_tokenizer.py`.
-   - Never invokes `model.encode()` or `model.decode()`.
-   - Loads vocabulary from `vocab.json`, merges from `merges.txt`, and added tokens from `tokenizer.json`.
-   - Reconstructs text using custom byte-level UTF-8 conversion.
+  - Completely recoded BPE tokenizer in `src/custom_tokenizer.py`.
+  - Never invokes `model.encode()` or `model.decode()`.
+  - Loads vocabulary from `vocab.json`, merges from `merges.txt`, and added tokens from `tokenizer.json`.
+  - Reconstructs text using custom byte-level UTF-8 conversion.
 
 2. **Performance Optimizations**:
-   - **Trie Auto-Completion**: Bypasses the model forward pass entirely when a function name has reached an unambiguous suffix.
-   - **First-Character Vocabulary Index**: Pre-indexes candidate tokens by first character for rapid logit mask evaluation.
-   - **Numeric Digit Filtering**: Restricts numeric parameters with `frozenset` lookups for optimal CPU throughput.
+  - **Trie Auto-Completion**: Bypasses the model forward pass entirely when a function name has reached an unambiguous suffix.
+  - **First-Character Vocabulary Index**: Pre-indexes candidate tokens by first character for rapid logit mask evaluation.
+  - **Numeric Digit Filtering**: Restricts numeric parameters with `frozenset` lookups for optimal CPU throughput.
 
 ---
 
